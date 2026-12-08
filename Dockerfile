@@ -15,7 +15,7 @@ ENV TZ=Asia/Shanghai \
 VOLUME ["/data"]
 EXPOSE 8899
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-  CMD python3 -c "import urllib.request,os;urllib.request.urlopen('http://127.0.0.1:%s/api/health'%os.environ.get('WEB_PORT','8899'),timeout=4)" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${WEB_PORT}/api/health" || exit 1
 
 CMD ["python3", "-u", "/app/app.py"]
