@@ -845,6 +845,8 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         if p in ("/", "/index.html"):
             return self._html()
+        if p == "/api/health":
+            return self._json({"ok": True, "uptime": iso(), "version": VERSION})
         if not self._authed(q):
             return self._json({"ok": False, "error": "unauthorized"}, 401)
         if p == "/api/status":
@@ -879,8 +881,6 @@ class Handler(BaseHTTPRequestHandler):
             ports = self.store.data["stats"].get("ports") or {}
             top = sorted(ports.items(), key=lambda kv: -kv[1])[:20]
             return self._json({"ok": True, "ports": [{"port": k, "n": v} for k, v in top]})
-        if p == "/api/health":
-            return self._json({"ok": True, "uptime": iso(), "version": VERSION})
         return self._json({"ok": False, "error": "not found"}, 404)
 
     def do_POST(self):
