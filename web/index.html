@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mhguard · IP 拦截控制台</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --line:#232b36; --txt:#c9d1d9; --dim:#8b949e;
+  --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; --acc2:#1f6feb;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.5 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif}
+a{color:var(--acc);text-decoration:none}
+header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:9}
+header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.5px}
+.badge{font-size:11px;padding:2px 8px;border-radius:10px;background:#1f6feb22;color:var(--acc);border:1px solid #1f6feb55}
+.badge.g{background:#3fb95022;color:var(--ok);border-color:#3fb95055}
+.badge.r{background:#f8514922;color:var(--bad);border-color:#f8514955}
+.badge.y{background:#d2992222;color:var(--warn);border-color:#d2992255}
+.sp{flex:1}
+main{padding:16px 18px;max-width:1400px;margin:0 auto}
+.grid{display:grid;gap:12px}
+.g5{grid-template-columns:repeat(5,1fr)}
+.g2{grid-template-columns:1fr 1fr}
+@media(max-width:900px){.g5{grid-template-columns:repeat(2,1fr)}.g2{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.card h2{font-size:12px;margin:0 0 10px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.8px}
+.kpi{font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
+.kpi small{font-size:12px;color:var(--dim);font-weight:400;margin-left:4px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim)}
+input,select{background:#0d1117;border:1px solid var(--line);color:var(--txt);border-radius:7px;padding:7px 9px;font:inherit;outline:none}
+input:focus{border-color:var(--acc2)}
+input[type=number]{width:90px}
+button{background:#21262d;border:1px solid var(--line);color:var(--txt);border-radius:7px;padding:7px 12px;cursor:pointer;font:inherit}
+button:hover{border-color:var(--acc2);background:#26303c}
+button.pri{background:var(--acc2);border-color:var(--acc2);color:#fff}
+button.pri:hover{background:#388bfd}
+button.dan{background:#f8514922;border-color:#f8514955;color:#ff7b72}
+button.gho{background:transparent}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:500}
+td.mono,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+tbody tr:hover{background:#1c2430}
+.log{font-family:ui-monospace,Consolas,monospace;font-size:12px;height:260px;overflow:auto;background:#0a0e14;border:1px solid var(--line);border-radius:8px;padding:10px}
+.log div{padding:1px 0;color:#b9c2cc}
+.log .ERROR{color:var(--bad)} .log .WARN{color:var(--warn)} .log .INFO{color:#8ab4f8}
+.log .t{color:#5c6a7a;margin-right:8px}
+.tbl-wrap{max-height:420px;overflow:auto}
+.opt{display:flex;align-items:center;gap:8px;padding:6px 0}
+.sw{width:38px;height:20px;border-radius:10px;background:#30363d;position:relative;cursor:pointer;transition:.15s;flex:none}
+.sw:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#8b949e;transition:.15s}
+.sw.on{background:#238636}.sw.on:after{left:20px;background:#fff}
+.hint{color:var(--dim);font-size:11.5px;margin-top:6px}
+.toast{position:fixed;right:18px;bottom:18px;background:#161b22;border:1px solid var(--line);border-left:3px solid var(--ok);padding:10px 14px;border-radius:8px;opacity:0;transform:translateY(8px);transition:.2s}
+.toast.show{opacity:1;transform:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>mhguard</h1>
+  <span class="badge" id="ver">v-</span>
+  <span class="badge" id="mode">-</span>
+  <span class="badge" id="status">-</span>
+  <span class="sp"></span>
+  <span class="hint" id="lastup">-</span>
+  <button class="gho" onclick="refreshAll(true)">刷新</button>
+</header>
+
+<main class="grid" style="gap:14px">
+
+<section class="grid g5">
+  <div class="card"><h2>累计连接</h2><div class="kpi" id="kTotal">-</div><div class="hint" id="kLast">-</div></div>
+  <div class="card"><h2>已拦截</h2><div class="kpi" id="kBlocked">-</div><div class="hint">含国外 IP 与阈值触发</div></div>
+  <div class="card"><h2>当前黑名单</h2><div class="kpi" id="kBan">-</div><div class="hint" id="kBanHint">-</div></div>
+  <div class="card"><h2>CN 地址段</h2><div class="kpi" id="kGeo">-</div><div class="hint" id="kGeoHint">-</div></div>
+  <div class="card"><h2>拦截引擎</h2><div class="kpi" id="kEng">-</div><div class="hint" id="kEngHint">-</div></div>
+</section>
+
+<section class="grid g2">
+  <div class="card">
+    <h2>策略开关</h2>
+    <div class="opt"><div class="sw" id="swForeign" onclick="toggle('block_foreign')"></div><div>拦截国外 IP（非中国段直接封）</div></div>
+    <div class="opt"><div class="sw" id="swAuto" onclick="toggle('auto_ban')"></div><div>连续命中超阈值自动拉黑</div></div>
+    <div class="opt"><div class="sw" id="swDry" onclick="toggle('dry_run')"></div><div>演练模式（只记录不真正丢包）</div></div>
+    <div class="row" style="margin-top:10px">
+      <label class="f">阈值次数<input type="number" id="cThr" min="1"></label>
+      <label class="f">时间窗(秒)<input type="number" id="cWin" min="10"></label>
+      <label class="f">封禁时长(秒, 0=永久)<input type="number" id="cBan" min="0"></label>
+      <label class="f">采集间隔(秒)<input type="number" id="cPoll" min="1" step="0.5"></label>
+      <button class="pri" onclick="savePolicy()">保存</button>
+    </div>
+    <div class="hint">阈值 = 同一 IP 在时间窗内出现 N 次连接即拉黑。</div>
+  </div>
+
+  <div class="card">
+    <h2>手动操作</h2>
+    <div class="row">
+      <input id="ipIn" placeholder="IP 地址，如 1.2.3.4" style="flex:1;min-width:180px">
+      <button class="dan" onclick="act('ban')">拉黑</button>
+      <button onclick="act('unban')">放行</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <input id="wlIn" placeholder="白名单 CIDR，如 203.0.113.0/24" style="flex:1;min-width:180px">
+      <button onclick="addWhite()">加入白名单</button>
+    </div>
+    <div class="hint" id="wlHint">-</div>
+    <hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
+    <div class="row">
+      <button onclick="post('/api/geo/refresh',{}).then(r=>toast('CN 段已刷新: '+r.count+' 条'))">刷新 CN 段</button>
+      <button onclick="post('/api/test-notify',{}).then(()=>toast('已发送测试消息到 Telegram'))">测试 TG 通知</button>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Telegram</h2>
+  <div class="row">
+    <label class="f" style="flex:1;min-width:240px">Bot Token<input id="tgTok" placeholder="123456:ABC..."></label>
+    <label class="f" style="flex:1;min-width:180px">Chat ID<input id="tgChat" placeholder="-1001234567890"></label>
+    <button class="pri" onclick="saveTg()">保存</button>
+  </div>
+  <div class="hint">Bot 内可用指令：/status /top /list /ban /unban /white /switch /geo /report</div>
+</section>
+
+<section class="card">
+  <h2>黑名单 <span class="hint" id="blCount"></span></h2>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>IP</th><th>地区</th><th>原因</th><th>来源</th><th>剩余</th><th>建立时间</th><th></th></tr></thead>
+      <tbody id="blBody"><tr><td colspan="7" class="hint">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>端口命中 Top</h2>
+  <div id="ports" class="row" style="gap:10px"></div>
+</section>
+
+<section class="card">
+  <h2>运行日志</h2>
+  <div class="log" id="logBox"></div>
+</section>
+
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || localStorage.getItem('mhguard_token') || '';
+if (TOKEN) localStorage.setItem('mhguard_token', TOKEN);
+const q = p => p + (TOKEN ? (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : '');
+let CFG = {};
+
+async function get(p){
+  const r = await fetch(q(p), {headers:{'X-Admin-Token':TOKEN}});
+  if (r.status === 401) { document.body.innerHTML = '<div style="padding:40px;font:14px sans-serif">需要访问令牌：在地址后加 <code>?token=你的令牌</code></div>'; throw new Error('401'); }
+  return r.json();
+}
+async function post(p, body){
+  const r = await fetch(q(p), {method:'POST', headers:{'Content-Type':'application/json','X-Admin-Token':TOKEN}, body:JSON.stringify(body||{})});
+  return r.json();
+}
+function toast(m){
+  const el = document.getElementById('toast');
+  el.textContent = m; el.classList.add('show');
+  clearTimeout(window._tt); window._tt = setTimeout(()=>el.classList.remove('show'), 2600);
+}
+
+function fmtLeft(s){
+  if (!s || s <= 0) return '永久';
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s/60) + 'm';
+  if (s < 86400) return (s/3600).toFixed(1) + 'h';
+  return (s/86400).toFixed(1) + 'd';
+}
+
+async function loadStatus(){
+  const d = await get('/api/status');
+  CFG = d.config || {};
+  document.getElementById('ver').textContent = 'v' + d.version;
+  document.getElementById('mode').textContent = d.blocker.mode + (d.blocker.ready ? '' : ' (未就绪)');
+  const st = document.getElementById('status');
+  st.textContent = d.config.dry_run ? '演练模式' : '运行中';
+  st.className = 'badge ' + (d.config.dry_run ? 'y' : 'g');
+  document.getElementById('kTotal').innerHTML = (d.stats.total||0) + '<small>次</small>';
+  document.getElementById('kBlocked').innerHTML = (d.stats.blocked||0) + '<small>次</small>';
+  document.getElementById('kLast').textContent = d.stats.last_ip ? ('最近 ' + d.stats.last_ip + ' · ' + (d.stats.last_ts||'')) : '暂无活动';
+  document.getElementById('kBan').innerHTML = (d.blacklist_count||0) + '<small>个</small>';
+  document.getElementById('kGeo').innerHTML = (d.geo.count||0) + '<small>段</small>';
+  document.getElementById('kGeoHint').textContent = d.geo.source + ' · ' + d.geo.updated;
+  document.getElementById('kEng').textContent = d.blocker.mode === 'nft' ? 'nftables' : d.blocker.mode;
+  document.getElementById('kEngHint').textContent = d.blocker.ready ? '就绪' : '未就绪（检查 NET_ADMIN）';
+  document.getElementById('lastup').textContent = new Date().toLocaleTimeString();
+
+  setSw('swForeign', d.config.block_foreign);
+  setSw('swAuto', d.config.auto_ban);
+  setSw('swDry', d.config.dry_run);
+  document.getElementById('cThr').value = d.config.threshold;
+  document.getElementById('cWin').value = d.config.window_seconds;
+  document.getElementById('cBan').value = d.config.ban_seconds;
+  document.getElementById('cPoll').value = d.config.poll_seconds;
+  document.getElementById('tgTok').value = d.config.tg_token || '';
+  document.getElementById('tgChat').value = d.config.tg_chat_id || '';
+  document.getElementById('wlHint').textContent = '当前白名单: ' + ((d.config.whitelist||[]).join(', ') || '(空)');
+
+  const ports = Object.entries(d.stats.ports || {}).sort((a,b)=>b[1]-a[1]).slice(0,12);
+  document.getElementById('ports').innerHTML = ports.length
+    ? ports.map(([p,n])=>`<span class="badge">${p} · ${n}</span>`).join('')
+    : '<span class="hint">暂无数据</span>';
+}
+
+function setSw(id, on){
+  const el = document.getElementById(id);
+  if (on) el.classList.add('on'); else el.classList.remove('on');
+}
+
+async function toggle(key){
+  const d = await post('/api/config', {[key]: !CFG[key]});
+  CFG = d.config || CFG;
+  await refreshAll();
+  toast(key + ' = ' + (CFG[key] ? '开' : '关'));
+}
+
+async function savePolicy(){
+  const body = {
+    threshold: +document.getElementById('cThr').value,
+    window_seconds: +document.getElementById('cWin').value,
+    ban_seconds: +document.getElementById('cBan').value,
+    poll_seconds: +document.getElementById('cPoll').value,
+  };
+  const d = await post('/api/config', body);
+  CFG = d.config || CFG;
+  toast('策略已保存');
+  await refreshAll();
+}
+
+async function saveTg(){
+  const d = await post('/api/config', {
+    tg_token: document.getElementById('tgTok').value.trim(),
+    tg_chat_id: document.getElementById('tgChat').value.trim(),
+  });
+  CFG = d.config || CFG;
+  toast('Telegram 配置已保存');
+}
+
+async function act(kind){
+  const ip = document.getElementById('ipIn').value.trim();
+  if (!ip) return toast('请输入 IP');
+  const d = await post('/api/' + kind, {ip});
+  toast(kind === 'ban' ? (d.banned ? '已拉黑 ' + ip : '未拉黑（已有记录或在白名单）') : (d.unbanned ? '已放行 ' + ip : '不在黑名单'));
+  await refreshAll();
+}
+
+async function addWhite(){
+  const cidr = document.getElementById('wlIn').value.trim();
+  if (!cidr) return toast('请输入 IP 或 CIDR');
+  const wl = (CFG.whitelist || []).slice();
+  if (!wl.includes(cidr)) wl.push(cidr);
+  const d = await post('/api/config', {whitelist: wl});
+  CFG = d.config || CFG;
+  document.getElementById('wlIn').value = '';
+  toast('已加入白名单');
+  await refreshAll();
+}
+
+async function loadBlacklist(){
+  const d = await get('/api/blacklist');
+  const rows = d.rows || [];
+  document.getElementById('blCount').textContent = '(' + rows.length + ')';
+  const tb = document.getElementById('blBody');
+  if (!rows.length){ tb.innerHTML = '<tr><td colspan="7" class="hint">黑名单为空</td></tr>'; return; }
+  tb.innerHTML = rows.map(r => `
+    <tr>
+      <td class="mono">${r.ip}</td>
+      <td>${r.country === 'FOREIGN' ? '<span class="badge y">境外</span>' : '<span class="badge">CN</span>'}</td>
+      <td>${r.reason === 'foreign' ? '国外 IP' : r.reason === 'threshold' ? '频率超限' : r.reason}</td>
+      <td>${r.who || '-'}</td>
+      <td>${fmtLeft(r.left)}</td>
+      <td class="hint">${r.created || '-'}</td>
+      <td><button class="gho" onclick="unban('${r.ip}')">放行</button></td>
+    </tr>`).join('');
+}
+
+async function unban(ip){
+  const d = await post('/api/unban', {ip});
+  toast(d.unbanned ? '已放行 ' + ip : '不在黑名单');
+  await refreshAll();
+}
+
+async function loadLogs(){
+  const d = await get('/api/logs?n=120');
+  const box = document.getElementById('logBox');
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  box.innerHTML = (d.rows||[]).map(r =>
+    `<div class="${r.level}"><span class="t">${r.t.slice(11)}</span>${escapeHtml(r.msg)}</div>`).join('');
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function escapeHtml(s){
+  return (s||'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+async function refreshAll(manual){
+  try{
+    await Promise.all([loadStatus(), loadBlacklist(), loadLogs()]);
+    if (manual) toast('已刷新');
+  }catch(e){}
+}
+
+refreshAll();
+setInterval(()=>{ refreshAll(); }, 5000);
+</script>
+</body>
+</html>
