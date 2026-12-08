@@ -1,0 +1,34 @@
+# mhguard —— 国外 IP 自动拦截 + Telegram 控制 + Web 控制台
+#
+# 必须用 host 网络：nftables 规则要落到宿主的 INPUT 链上，
+# 同时读宿主的 /proc/net/nf_conntrack 才能看到全部连接。
+#
+# 启动：
+#   cp .env.example .env   # 填 TG token / chat id / 管理令牌
+#   docker compose up -d
+#
+# 访问： http://<host>:8899/?token=<ADMIN_TOKEN>
+
+services:
+  mhguard:
+    build: .
+    image: mhguard:latest
+    container_name: mhguard
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      - WEB_PORT=${WEB_PORT:-8899}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:?请在 .env 里设置 ADMIN_TOKEN}
+      - LOG_KEEP=1000
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
