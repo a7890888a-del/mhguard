@@ -46,6 +46,13 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 WEB_PORT = int(os.environ.get("WEB_PORT", "8899"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 APNIC_URL = "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"
+GEO_SOURCES = [
+    ("APNIC", "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"),
+    ("ARIN", "https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest"),
+    ("RIPE", "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-latest"),
+    ("LACNIC", "https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-latest"),
+    ("AFRINIC", "https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-latest"),
+]
 NFT_TABLE = "mhguard"
 NFT_SET = "blocked"
 
@@ -70,6 +77,8 @@ DEFAULT_CONFIG = {
     "window_seconds": 300,
     "ban_seconds": 86400,
     "block_foreign": False,
+    "block_countries": [],         # 命中这些国家代码即拦截，例如 ["US","RU"]
+    "allow_countries": [],         # 只放行这些国家（优先级最高），例如 ["CN","HK","TW"]
     "auto_ban": True,
     "dry_run": False,
     "mode": "nft",                 # nft | none
@@ -83,6 +92,7 @@ DEFAULT_CONFIG = {
     "notify_on_auto_ban": True,
     "notify_on_foreign": True,
     "geo_refresh_hours": 24,
+    "report_hour": -1,             # 0-23: send a daily digest at this hour, -1 = off
     "poll_seconds": 2.0,
     "log_keep": 500,
 }
@@ -164,107 +174,188 @@ class Store:
             self.data["audit"] = self.data["audit"][-500:]
 
 
-class GeoCN:
-    """China IPv4 ranges -> sorted interval table for fast membership tests."""
+class GeoIP:
+    """IPv4 -> country index built from APNIC delegated stats.
 
-    def __init__(self, path):
-        self.path = path
+    Keeps two views:
+      * global sorted interval list (start, end, cc) for O(log n) lookups
+      * per-country network list, so `contains("CN", ip)` stays cheap
+
+    Files:
+      data/geo_all.json  -- {"CC": [[start, end], ...], ...}
+      data/cn_cidr.txt   -- legacy CN list (kept for compatibility)
+    """
+
+    def __init__(self, data_dir):
+        self.dir = data_dir
+        self.all_path = os.path.join(data_dir, "geo_all.json")
+        self.cn_path = os.path.join(data_dir, "cn_cidr.txt")
         self.lock = threading.Lock()
+        self.cache = {}                 # ip -> cc
+        self.cache_max = 20000
         self.starts = []
         self.ends = []
-        self.count = 0
+        self.ccs = []
+        self.by_country = {}
+        self.count = 0                  # CN interval count (compat)
+        self.total = 0                  # all intervals
         self.updated_at = 0
         self.source = "none"
         self.load()
 
+    # ---------- loading ----------
     def load(self):
-        if not os.path.exists(self.path):
-            self._build([ipaddress.ip_network(c) for c in CN_FALLBACK], "fallback")
-            return
-        nets = []
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                for line in f:
+        if os.path.exists(self.all_path):
+            try:
+                d = json.load(open(self.all_path, encoding="utf-8"))
+                self._build(d, "file")
+                return
+            except Exception as e:
+                log("ERROR", "load geo_all.json failed: %r" % e)
+        # legacy fallback: CN only
+        nets = {}
+        if os.path.exists(self.cn_path):
+            try:
+                arr = []
+                for line in open(self.cn_path, encoding="utf-8"):
                     line = line.strip()
                     if line and not line.startswith("#"):
-                        try:
-                            nets.append(ipaddress.ip_network(line, strict=False))
-                        except Exception:
-                            pass
-        except Exception as e:
-            log("ERROR", "load cn cidr failed: %r" % e)
+                        n = ipaddress.ip_network(line, strict=False)
+                        arr.append([int(n.network_address), int(n.broadcast_address)])
+                if arr:
+                    nets["CN"] = arr
+            except Exception as e:
+                log("ERROR", "load cn_cidr.txt failed: %r" % e)
         if not nets:
-            nets = [ipaddress.ip_network(c) for c in CN_FALLBACK]
+            arr = []
+            for c in CN_FALLBACK:
+                n = ipaddress.ip_network(c, strict=False)
+                arr.append([int(n.network_address), int(n.broadcast_address)])
+            nets = {"CN": arr}
             self._build(nets, "fallback")
         else:
             self._build(nets, "file")
 
-    def _build(self, nets, source):
-        pairs = []
-        for n in nets:
-            pairs.append((int(n.network_address), int(n.broadcast_address)))
-        pairs.sort()
-        merged = []
-        for s, e in pairs:
-            if merged and s <= merged[-1][1] + 1:
-                merged[-1][1] = max(merged[-1][1], e)
-            else:
-                merged.append([s, e])
+    def _build(self, nets_by_cc, source):
+        flat = []
+        per = {}
+        for cc, pairs in nets_by_cc.items():
+            merged = []
+            for s0, e0 in sorted(pairs):
+                if merged and s0 <= merged[-1][1] + 1:
+                    merged[-1][1] = max(merged[-1][1], e0)
+                else:
+                    merged.append([s0, e0])
+            per[cc] = merged
+            for s0, e0 in merged:
+                flat.append((s0, e0, cc))
+        flat.sort()
         with self.lock:
-            self.starts = [m[0] for m in merged]
-            self.ends = [m[1] for m in merged]
-            self.count = len(merged)
+            self.starts = [x[0] for x in flat]
+            self.ends = [x[1] for x in flat]
+            self.ccs = [x[2] for x in flat]
+            self.by_country = per
+            self.total = len(flat)
+            self.count = len(per.get("CN", []))
+            self.cache.clear()
             self.updated_at = now_ts()
             self.source = source
-        log("INFO", "CN ranges loaded: %d intervals (%s)" % (len(merged), source))
+        log("INFO", "geo loaded: %d intervals, %d countries (%s), CN=%d"
+            % (len(flat), len(per), source, len(per.get("CN", []))))
 
-    def refresh(self):
-        try:
-            req = urllib.request.Request(APNIC_URL, headers={"User-Agent": "mhguard/" + VERSION})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                txt = r.read().decode("utf-8", "replace")
-        except Exception as e:
-            log("WARN", "APNIC download failed: %r" % e)
-            return False
-        nets = []
-        for line in txt.splitlines():
-            if "|CN|ipv4|" not in line:
-                continue
-            p = line.split("|")
-            if len(p) < 5 or p[2] != "ipv4":
-                continue
-            try:
-                start = ipaddress.IPv4Address(p[3])
-                cnt = int(p[4])
-            except Exception:
-                continue
-            if cnt <= 0 or cnt & (cnt - 1):
-                continue
-            prefix = 32 - (cnt.bit_length() - 1)
-            try:
-                nets.append(ipaddress.ip_network("%s/%d" % (start, prefix), strict=False))
-            except Exception:
-                continue
-        if not nets:
-            return False
-        with open(self.path + ".tmp", "w", encoding="utf-8") as f:
-            for n in nets:
-                f.write(str(n) + "\n")
-        os.replace(self.path + ".tmp", self.path)
-        self._build(nets, "apnic")
-        return True
-
-    def contains(self, ip):
+    # ---------- queries ----------
+    def country(self, ip):
+        with self.lock:
+            cc = self.cache.get(ip)
+            if cc is not None:
+                return cc
         try:
             v = int(ipaddress.IPv4Address(ip))
         except Exception:
-            return False
+            return None
         import bisect
         with self.lock:
             i = bisect.bisect_right(self.starts, v) - 1
-            if i < 0:
-                return False
-            return v <= self.ends[i]
+            cc = self.ccs[i] if (i >= 0 and v <= self.ends[i]) else None
+            if len(self.cache) > self.cache_max:
+                self.cache.clear()
+            self.cache[ip] = cc
+        return cc
+
+    def contains(self, ip, cc="CN"):
+        """Backwards-compatible helper: is this IP inside `cc`?"""
+        return self.country(ip) == cc
+
+    def countries(self):
+        with self.lock:
+            return sorted(self.by_country.keys())
+
+    # ---------- refresh ----------
+    def _parse_rir(self, txt, buckets, cn_nets):
+        n = 0
+        for line in txt.splitlines():
+            if "|ipv4|" not in line:
+                continue
+            p = line.split("|")
+            if len(p) < 5:
+                continue
+            cc = p[1].strip().upper()
+            if len(cc) != 2 or not cc.isalpha():
+                continue
+            try:
+                start = int(ipaddress.IPv4Address(p[3]))
+                cnt = int(p[4])
+            except Exception:
+                continue
+            if cnt <= 0 or (cnt & (cnt - 1)):
+                continue
+            buckets.setdefault(cc, []).append([start, start + cnt - 1])
+            n += 1
+            if cc == "CN":
+                try:
+                    prefix = 32 - (cnt.bit_length() - 1)
+                    cn_nets.append(ipaddress.ip_network("%s/%d" % (p[3], prefix), strict=False))
+                except Exception:
+                    pass
+        return n
+
+    def refresh(self):
+        buckets = {}
+        cn_nets = []
+        total = 0
+        ok_sources = []
+        for name, url in GEO_SOURCES:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "mhguard/" + VERSION})
+                with urllib.request.urlopen(req, timeout=240) as r:
+                    txt = r.read().decode("utf-8", "replace")
+                n = self._parse_rir(txt, buckets, cn_nets)
+                if n:
+                    ok_sources.append("%s:%d" % (name, n))
+                    total += n
+                    log("INFO", "geo source %s parsed (%d records)" % (name, n))
+                else:
+                    log("WARN", "geo source %s returned no ipv4 records" % name)
+            except Exception as e:
+                log("WARN", "geo source %s failed: %r" % (name, e))
+        if not buckets:
+            return False
+        tmp = self.all_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(buckets, f, separators=(",", ":"))
+        os.replace(tmp, self.all_path)
+        if cn_nets:
+            with open(self.cn_path + ".tmp", "w", encoding="utf-8") as f:
+                for n in cn_nets:
+                    f.write(str(n) + "\n")
+            os.replace(self.cn_path + ".tmp", self.cn_path)
+        self._build(buckets, "rir")
+        log("INFO", "geo refresh done: %d records from %s" % (total, ", ".join(ok_sources)))
+        return True
+
+
+# backwards compatibility: the rest of the code talks to `geo` the same way
+GeoCN = GeoIP
 
 
 class Blocker:
@@ -433,6 +524,19 @@ class Analyzer:
                 return True
         return False
 
+    def _bump_daily(self, cc):
+        """Per-day counters for the daily report (resets at local midnight)."""
+        st = self.store.data["stats"]
+        d = st.get("daily") or {}
+        today = datetime.now().strftime("%Y-%m-%d")
+        if d.get("date") != today:
+            d = {"date": today, "blocked": 0, "countries": {}, "reasons": {}}
+        d["blocked"] = d.get("blocked", 0) + 1
+        if cc:
+            cs = d.setdefault("countries", {})
+            cs[cc] = cs.get(cc, 0) + 1
+        st["daily"] = d
+
     def ban(self, ip, reason, who="auto", note=""):
         cfg = self.store.cfg
         if self.is_whitelisted(ip):
@@ -450,10 +554,11 @@ class Analyzer:
                 "who": who,
                 "note": note,
                 "created": iso(),
-                "country": "FOREIGN" if not self.geo.contains(ip) else "CN",
+                "country": self.geo.country(ip) or "??",
             }
         if not cfg.get("dry_run"):
             self.blocker.add(ip, secs)
+        self._bump_daily(self.geo.country(ip))
         self.store.audit(who, "ban", ip, "%s %s" % (reason, note))
         self.store.save()
         log("INFO", "BAN %s reason=%s by=%s%s" % (ip, reason, who, " (dry-run)" if cfg.get("dry_run") else ""))
@@ -504,16 +609,26 @@ class Analyzer:
         with self.store.lock:
             if ip in self.store.data["blacklist"]:
                 return
-        foreign = not self.geo.contains(ip)
-        if cfg.get("block_foreign") and foreign:
-            fp = set(int(p) for p in (cfg.get("foreign_ports") or []) if str(p).isdigit())
-            if fp and port and port not in fp:
-                pass  # this port is excluded from foreign blocking
-            else:
-                if self.ban(ip, "foreign", "auto", "非中国 IP (%s)" % source):
-                    with self.store.lock:
-                        self.store.data["stats"]["blocked"] = self.store.data["stats"].get("blocked", 0) + 1
-                return
+        cc = self.geo.country(ip)
+        allow = cfg.get("allow_countries") or []
+        block = cfg.get("block_countries") or []
+        fp = set(int(p) for p in (cfg.get("foreign_ports") or []) if str(p).isdigit())
+        port_ok = (not fp) or (not port) or (port in fp)
+
+        reason = None
+        note = ""
+        if allow and port_ok and cc not in allow:
+            reason, note = "country", "国家 %s 不在放行名单 (%s)" % (cc or "未知", source)
+        elif block and port_ok and cc in block:
+            reason, note = "country", "命中拦截国家 %s (%s)" % (cc, source)
+        elif cfg.get("block_foreign") and port_ok and cc != "CN":
+            reason, note = "foreign", "非中国 IP %s (%s)" % (cc or "?", source)
+
+        if reason:
+            if self.ban(ip, reason, "auto", note):
+                with self.store.lock:
+                    self.store.data["stats"]["blocked"] = self.store.data["stats"].get("blocked", 0) + 1
+            return
         if not cfg.get("auto_ban"):
             return
         win = int(cfg.get("window_seconds") or 300)
@@ -891,6 +1006,25 @@ def validate_patch(b):
     for k in CONFIG_TEXT:
         if k in b:
             out[k] = str(b[k]).strip()
+    for k in ("block_countries", "allow_countries"):
+        if k in b:
+            cc = []
+            for x in (b[k] or []):
+                s0 = str(x).strip().upper()
+                if not s0:
+                    continue
+                if len(s0) != 2 or not s0.isalpha():
+                    return None, "%s 里 %r 不是两位国家代码" % (k, x)
+                cc.append(s0)
+            out[k] = sorted(set(cc))
+    if "report_hour" in b:
+        try:
+            v = int(b["report_hour"])
+        except Exception:
+            return None, "report_hour 必须是整数"
+        if not -1 <= v <= 23:
+            return None, "report_hour 范围 -1 到 23"
+        out["report_hour"] = v
     if "mode" in out and out["mode"] not in ("nft", "none"):
         return None, "mode 只能是 nft 或 none"
     return out, None
@@ -1076,7 +1210,7 @@ def main():
     if booted:
         store.save()
 
-    geo = GeoCN(os.path.join(DATA_DIR, "cn_cidr.txt"))
+    geo = GeoIP(DATA_DIR)
     notifier = Notifier(store)
     blocker = Blocker(store.cfg.get("mode") or "nft")
     blocker.restore(store.data.get("blacklist") or {})
@@ -1086,8 +1220,9 @@ def main():
     def geo_loop():
         time.sleep(5)
         try:
-            if geo.source == "fallback" or geo.count < 200:
-                log("INFO", "boot geo refresh from APNIC...")
+            # need the full multi-RIR table for country rules
+            if geo.source != "rir" or geo.total < 20000:
+                log("INFO", "boot geo refresh from RIRs (source=%s total=%d)..." % (geo.source, geo.total))
                 geo.refresh()
         except Exception as e:
             log("ERROR", "boot geo refresh: %r" % e)
@@ -1110,8 +1245,41 @@ def main():
                 log("ERROR", "housekeep: %r" % e)
             time.sleep(30)
 
+    # daily report loop
+    def daily_loop():
+        last_sent = ""
+        while True:
+            try:
+                hour = int(store.cfg.get("report_hour", -1))
+                now = datetime.now()
+                if 0 <= hour <= 23 and now.hour == hour:
+                    key = now.strftime("%Y-%m-%d")
+                    if last_sent != key:
+                        last_sent = key
+                        d = (store.data["stats"].get("daily") or {})
+                        if d.get("date") == key and d.get("blocked"):
+                            top_c = sorted((d.get("countries") or {}).items(),
+                                           key=lambda kv: -kv[1])[:6]
+                            bl = store.data.get("blacklist") or {}
+                            active = sum(1 for v in bl.values()
+                                         if not v.get("until") or v["until"] > now_ts())
+                            txt = ("<b>mhguard 日报 %s</b>\n"
+                                   "今日拦截: <b>%d</b> 次\n"
+                                   "国家分布: %s\n"
+                                   "当前黑名单: %d\n"
+                                   "累计连接: %d") % (
+                                key, d.get("blocked", 0),
+                                ", ".join("%s %d" % (c, n) for c, n in top_c) or "-",
+                                active, store.data["stats"].get("total", 0))
+                            notifier.send(txt, [[{"text": "📊 详情", "callback_data": "status:"}]])
+                            log("INFO", "daily report sent for %s" % key)
+            except Exception as e:
+                log("ERROR", "daily loop: %r" % e)
+            time.sleep(300)
+
     threading.Thread(target=geo_loop, daemon=True, name="geo").start()
     threading.Thread(target=house_loop, daemon=True, name="house").start()
+    threading.Thread(target=daily_loop, daemon=True, name="daily").start()
     Collector(analyzer, store).start()
     Bot(store, analyzer, geo).start()
 
