@@ -12,14 +12,17 @@
 
 | 模块 | 说明 |
 |---|---|
-| **国外 IP 拦截** | 内置中国 IPv4 段（APNIC delegated 数据，每日刷新），非 CN 直接 `drop` |
+| **国外 IP 拦截** | 内置中国 IPv4 段（APNIC delegated 数据，每日刷新，4119 个合并区间），非 CN 直接 `drop` |
+| **按端口拦截** | `foreign_ports` 可限定只对指定端口（如 80,443）做境外拦截，SSH 等管理端口不受影响 |
 | **阈值拉黑** | 同一 IP 在时间窗内出现 N 次连接 → 自动拉黑（默认 5 次/300 秒） |
 | **Telegram 控制** | `/status /top /list /ban /unban /white /switch /geo /report` |
 | **按钮操作** | 拦截通知带 inline 按钮：✅ 取消拉黑、📋 当前状态；`/switch` 面板可点开关 |
-| **Web 控制台** | 仪表盘、策略开关、手动拉黑/放行、白名单、黑名单表、端口 Top、实时日志 |
+| **Web 控制台** | 仪表盘、策略开关、手动拉黑/放行、白名单、黑名单表、端口 Top、实时日志、导出配置 |
+| **配置校验** | 阈值/时长/端口/白名单非法值直接拒绝（400 + 中文原因），不会把服务写坏 |
 | **演练模式** | dry-run：只记录判定结果，不真正丢包，方便先观察几天 |
-| **白名单** | CIDR 级白名单，永远不拦（默认含回环/内网段） |
-| **审计** | 每次拉黑/放行记录操作人（auto / tg / web）与时间 |
+| **白名单** | CIDR 级白名单，永远不拦（默认含回环/内网段），改动立即生效 |
+| **审计 & 日志** | 每次拉黑/放行记录操作人；运行日志落盘 `data/mhguard.log`，5MB 自动轮转 |
+| **丢包计数** | nft 规则带 `counter`，`/api/status` 的 `dropped_packets` 就是真实丢包数 |
 
 ## 拦截原理
 
@@ -108,12 +111,57 @@ docker compose up -d
 | `window_seconds` | 300 | 滑动窗口长度 |
 | `ban_seconds` | 86400 | 封禁时长，0 = 永久 |
 | `block_foreign` | false | 是否直接拦截非中国 IP |
+| `foreign_ports` | [] | 只对这些端口做境外拦截，空 = 全部 |
 | `auto_ban` | true | 是否按阈值自动拉黑 |
 | `dry_run` | false | 演练模式 |
 | `watch_ports` | [] | 只监控这些端口，空 = 全部 |
 | `whitelist` | 回环/内网 | CIDR 列表，永不拦截 |
 | `tg_token` / `tg_chat_id` | - | Telegram 凭据 |
 | `poll_seconds` | 2.0 | conntrack 轮询间隔 |
+
+## 验收记录
+
+自己在 9022（fnOS / Debian 12，nftables 1.0.6）上跑过的验证：
+
+| 项目 | 结果 |
+|---|---|
+| **真实丢包** | 临时 OUTPUT 链 + `counter` → `dropped packets: 12 bytes: 720`，内核确实在丢 |
+| **Bot 逻辑单测** | 22 项全过（`test_bot.py`，含 `/ban`、`/unban`、inline 回调、白名单、阈值、过期、持久化） |
+| **配置校验** | `threshold=0` / `1.2.3.4/99` / `foreign_ports=["abc"]` 全部 400 + 中文原因 |
+| **端口策略** | `foreign_ports=[80]` 时 22 端口不拦、80 端口拦 |
+| **白名单即时生效** | 加白→放行→再上报不拦；移除→重新拦 |
+| **Web 渲染** | 无头 Chrome：KPI `total=114 blocked=7 geo=4119`、开关状态、端口 Top、日志行都正常 |
+| **健康检查** | `healthy`，`/api/health` 免鉴权 |
+| **日志落盘** | `data/mhguard.log` 正常写入并轮转 |
+
+跑单测（用独立 nft 表，不碰生产规则）：
+
+```sh
+docker run --rm --network host --cap-add NET_ADMIN \
+  -e MHGUARD_NFT_TABLE=mhguard_test \
+  -v $PWD/test_bot.py:/t.py:ro -v $PWD/app.py:/app/app.py:ro -v $PWD/web:/app/web:ro \
+  --entrypoint python3 mhguard:latest /t.py
+```
+
+## API
+
+所有 `/api/*` 需要 `?token=<ADMIN_TOKEN>` 或 `X-Admin-Token` 头（`/api/health` 与 `/api/report` 除外）。
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/health` | 健康检查（免鉴权） |
+| GET | `/api/status` | 运行状态、配置、geo、统计、丢包数 |
+| GET | `/api/blacklist` | 黑名单（含剩余时长） |
+| GET | `/api/logs?n=200` | 最近日志 |
+| GET | `/api/audit` | 操作审计 |
+| GET | `/api/top` | 端口命中 Top |
+| GET | `/api/export` | 导出配置 + 黑名单（JSON） |
+| POST | `/api/ban` `{"ip":"1.2.3.4"}` | 手动拉黑 |
+| POST | `/api/unban` `{"ip":"1.2.3.4"}` | 放行 |
+| POST | `/api/config` | 修改配置（带校验） |
+| POST | `/api/geo/refresh` | 立即刷新 CN 段 |
+| POST | `/api/test-notify` | 发一条测试 TG 消息 |
+| POST | `/api/report` `{"ip":"..","port":443}` | 其它服务上报连接（免鉴权） |
 
 ## 安全提示
 
