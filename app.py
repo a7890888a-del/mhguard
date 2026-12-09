@@ -75,6 +75,7 @@ DEFAULT_CONFIG = {
     "mode": "nft",                 # nft | none
     "sources": ["conntrack"],      # conntrack | report
     "watch_ports": [],             # empty = all ports
+    "foreign_ports": [],           # empty = all ports; else only these get foreign-blocked
     "whitelist": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
                   "192.168.0.0/16", "100.64.0.0/10"],
     "tg_token": "",
@@ -88,6 +89,16 @@ DEFAULT_CONFIG = {
 
 LOG_LOCK = threading.Lock()
 LOGS = deque(maxlen=int(os.environ.get("LOG_KEEP", "800")))
+LOG_PATH = None          # set in main()
+LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _rotate_log(path):
+    try:
+        if os.path.getsize(path) > LOG_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
 
 
 def now_ts():
@@ -102,6 +113,13 @@ def log(level, msg):
     line = {"t": iso(), "level": level, "msg": msg}
     with LOG_LOCK:
         LOGS.append(line)
+        if LOG_PATH:
+            try:
+                _rotate_log(LOG_PATH)
+                with open(LOG_PATH, "a", encoding="utf-8") as f:
+                    f.write("%s %-5s %s\n" % (line["t"], level, msg))
+            except Exception:
+                pass
     print("[%s] %-5s %s" % (line["t"], level, msg), flush=True)
 
 
@@ -252,8 +270,10 @@ class GeoCN:
 class Blocker:
     """nftables set with per-element timeout."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, table=None):
         self.mode = mode
+        self.table = table or os.environ.get("MHGUARD_NFT_TABLE") or NFT_TABLE
+        self.setname = NFT_SET
         self.ready = False
         self.lock = threading.Lock()
         if mode == "nft":
@@ -269,6 +289,7 @@ class Blocker:
         return None
 
     def _init_nft(self):
+        t, sn = self.table, self.setname
         script = (
             "table inet %s\n"
             "delete table inet %s\n"
@@ -276,17 +297,38 @@ class Blocker:
             "  set %s { type ipv4_addr; flags timeout; }\n"
             "  chain input {\n"
             "    type filter hook input priority -15; policy accept;\n"
-            "    ip saddr @%s drop\n"
+            "    ip saddr @%s counter drop\n"
             "  }\n"
             "}\n"
-        ) % (NFT_TABLE, NFT_TABLE, NFT_TABLE, NFT_SET, NFT_SET)
+        ) % (t, t, t, sn, sn)
         err = self._nft(script)
         if err:
             log("ERROR", "nft init failed: %s" % err)
             self.ready = False
             return
         self.ready = True
-        log("INFO", "nftables table inet %s ready (set=%s)" % (NFT_TABLE, NFT_SET))
+        log("INFO", "nftables table inet %s ready (set=%s)" % (t, sn))
+
+    def drop_counter(self):
+        """Packets actually dropped by the kernel rule (needs the `counter` flag)."""
+        if self.mode != "nft" or not self.ready:
+            return 0
+        r = self._run(["nft", "-j", "list", "chain", "inet", self.table, "input"])
+        if r.returncode != 0:
+            return 0
+        try:
+            d = json.loads(r.stdout)
+            for n in d.get("nftables", []):
+                rule = n.get("rule")
+                if not rule:
+                    continue
+                for expr in rule.get("expr", []):
+                    c = expr.get("counter")
+                    if c:
+                        return int(c.get("packets", 0))
+        except Exception:
+            pass
+        return 0
 
     def restore(self, entries):
         """Re-apply persisted bans after a restart (nft sets are not persistent)."""
@@ -308,7 +350,7 @@ class Blocker:
             return
         tmo = " timeout %ds" % seconds if seconds and seconds > 0 else ""
         with self.lock:
-            err = self._nft("add element inet %s %s { %s%s }\n" % (NFT_TABLE, NFT_SET, ip, tmo))
+            err = self._nft("add element inet %s %s { %s%s }\n" % (self.table, self.setname, ip, tmo))
         if err:
             log("ERROR", "nft add %s failed: %s" % (ip, err))
 
@@ -316,29 +358,39 @@ class Blocker:
         if self.mode != "nft" or not self.ready:
             return
         with self.lock:
-            self._nft("delete element inet %s %s { %s }\n" % (NFT_TABLE, NFT_SET, ip))
+            self._nft("delete element inet %s %s { %s }\n" % (self.table, self.setname, ip))
+
+    @staticmethod
+    def _flatten(v, depth=0):
+        """nft -j wraps set elements in several layers; dig out the IP string."""
+        while isinstance(v, dict) and depth < 6:
+            v = v.get("val") or v.get("elem") or v.get("prefix") or v
+            depth += 1
+        return v if isinstance(v, str) else None
 
     def list(self):
         if self.mode != "nft" or not self.ready:
             return []
-        r = self._run(["nft", "-j", "list", "set", "inet", NFT_TABLE, NFT_SET])
+        r = self._run(["nft", "-j", "list", "set", "inet", self.table, self.setname])
         out = []
         if r.returncode == 0:
             try:
                 d = json.loads(r.stdout)
                 for n in d.get("nftables", []):
-                    el = n.get("element")
-                    if el and el.get("elem"):
-                        out.append(el["elem"])
-            except Exception:
-                pass
+                    st = n.get("set") or {}
+                    for item in (st.get("elem") or []):
+                        ip = self._flatten(item)
+                        if ip:
+                            out.append(ip)
+            except Exception as e:
+                log("WARN", "nft list parse: %r" % e)
         return out
 
     def clear_all(self):
         if self.mode != "nft" or not self.ready:
             return
         with self.lock:
-            self._nft("flush set inet %s %s\n" % (NFT_TABLE, NFT_SET))
+            self._nft("flush set inet %s %s\n" % (self.table, self.setname))
 
 
 class Analyzer:
@@ -454,10 +506,14 @@ class Analyzer:
                 return
         foreign = not self.geo.contains(ip)
         if cfg.get("block_foreign") and foreign:
-            if self.ban(ip, "foreign", "auto", "非中国 IP (%s)" % source):
-                with self.store.lock:
-                    self.store.data["stats"]["blocked"] = self.store.data["stats"].get("blocked", 0) + 1
-            return
+            fp = set(int(p) for p in (cfg.get("foreign_ports") or []) if str(p).isdigit())
+            if fp and port and port not in fp:
+                pass  # this port is excluded from foreign blocking
+            else:
+                if self.ban(ip, "foreign", "auto", "非中国 IP (%s)" % source):
+                    with self.store.lock:
+                        self.store.data["stats"]["blocked"] = self.store.data["stats"].get("blocked", 0) + 1
+                return
         if not cfg.get("auto_ban"):
             return
         win = int(cfg.get("window_seconds") or 300)
@@ -791,6 +847,55 @@ class Bot(threading.Thread):
                 time.sleep(5)
 
 
+CONFIG_NUMERIC = {
+    "threshold": (1, 10000),
+    "window_seconds": (10, 86400),
+    "ban_seconds": (0, 31536000),
+    "poll_seconds": (0.5, 60),
+    "geo_refresh_hours": (1, 720),
+}
+CONFIG_BOOL = ("block_foreign", "auto_ban", "dry_run", "notify_on_auto_ban", "notify_on_foreign")
+CONFIG_PORTS = ("watch_ports", "foreign_ports")
+CONFIG_TEXT = ("mode", "tg_token", "tg_chat_id")
+
+
+def validate_patch(b):
+    """Validate a config patch. Returns (clean_dict, error_message)."""
+    out = {}
+    for k, (lo, hi) in CONFIG_NUMERIC.items():
+        if k in b:
+            try:
+                v = float(b[k]) if k == "poll_seconds" else int(b[k])
+            except Exception:
+                return None, "%s 必须是数字" % k
+            if not lo <= v <= hi:
+                return None, "%s 超出范围 %s-%s" % (k, lo, hi)
+            out[k] = v
+    for k in CONFIG_BOOL:
+        if k in b:
+            out[k] = bool(b[k])
+    for k in CONFIG_PORTS:
+        if k in b:
+            try:
+                out[k] = sorted(set(int(x) for x in b[k]))
+            except Exception:
+                return None, "%s 必须是端口数字数组" % k
+    if "whitelist" in b:
+        wl = []
+        for c in b["whitelist"] or []:
+            try:
+                wl.append(str(ipaddress.ip_network(str(c).strip(), strict=False)))
+            except Exception:
+                return None, "非法地址: %s" % c
+        out["whitelist"] = wl
+    for k in CONFIG_TEXT:
+        if k in b:
+            out[k] = str(b[k]).strip()
+    if "mode" in out and out["mode"] not in ("nft", "none"):
+        return None, "mode 只能是 nft 或 none"
+    return out, None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "mhguard/" + VERSION
     store = None
@@ -860,7 +965,8 @@ class Handler(BaseHTTPRequestHandler):
                           "last_ip": st.get("last_ip"), "last_ts": st.get("last_ts"),
                           "ports": st.get("ports", {})},
                 "blacklist_count": len(active),
-                "blocker": {"mode": self.analyzer.blocker.mode, "ready": self.analyzer.blocker.ready},
+                "blocker": {"mode": self.analyzer.blocker.mode, "ready": self.analyzer.blocker.ready,
+                            "dropped_packets": self.analyzer.blocker.drop_counter()},
             })
         if p == "/api/blacklist":
             bl = self.store.data["blacklist"]
@@ -877,6 +983,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "rows": list(LOGS)[-n:]})
         if p == "/api/audit":
             return self._json({"ok": True, "rows": self.store.data["audit"][-200:]})
+        if p == "/api/export":
+            return self._json({
+                "ok": True, "exported_at": iso(), "version": VERSION,
+                "config": self.store.cfg,
+                "blacklist": self.store.data["blacklist"],
+            })
         if p == "/api/top":
             ports = self.store.data["stats"].get("ports") or {}
             top = sorted(ports.items(), key=lambda kv: -kv[1])[:20]
@@ -910,16 +1022,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "unbanned": ok})
         if p == "/api/config":
             c = self.store.cfg
-            allowed = ["threshold", "window_seconds", "ban_seconds", "block_foreign",
-                       "auto_ban", "dry_run", "mode", "watch_ports", "whitelist",
-                       "tg_token", "tg_chat_id", "notify_on_auto_ban", "poll_seconds"]
-            for k in allowed:
-                if k in b:
-                    c[k] = b[k]
+            clean, err = validate_patch(b)
+            if err:
+                return self._json({"ok": False, "error": err}, 400)
+            for k, v in clean.items():
+                c[k] = v
             self.store.save()
-            if "whitelist" in b:
+            if "whitelist" in clean:
                 self.analyzer.invalidate_whitelist()
-            log("INFO", "config updated via web")
+            log("INFO", "config updated via web: %s" % ", ".join(sorted(clean.keys())))
             return self._json({"ok": True, "config": c})
         if p == "/api/geo/refresh":
             ok = self.geo.refresh()
@@ -932,7 +1043,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global LOG_PATH
     os.makedirs(DATA_DIR, exist_ok=True)
+    LOG_PATH = os.path.join(DATA_DIR, "mhguard.log")
     store = Store(os.path.join(DATA_DIR, "state.json"))
 
     # bootstrap config from environment on first boot
