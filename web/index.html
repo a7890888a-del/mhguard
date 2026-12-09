@@ -93,6 +93,12 @@ tbody tr:hover{background:#1c2430}
       <label class="f">境外拦截端口(空=全部)<input id="cFPorts" placeholder="80,443" style="width:130px"></label>
       <button class="pri" onclick="savePolicy()">保存</button>
     </div>
+    <div class="row" style="margin-top:10px">
+      <label class="f">拦截国家(英文逗号)<input id="cBlockCC" placeholder="US,RU" style="width:150px"></label>
+      <label class="f">仅放行国家(优先)<input id="cAllowCC" placeholder="CN,HK,TW" style="width:150px"></label>
+      <label class="f">日报推送时间(0-23,-1关)<input type="number" id="cReport" min="-1" max="23" style="width:110px"></label>
+    </div>
+    <div class="hint">「仅放行国家」优先级最高：填了它就只放行这些国家，其余全拦；留空则用「拦截国家 / 境外拦截」规则。</div>
     <div class="hint">阈值 = 同一 IP 在时间窗内出现 N 次连接即拉黑。</div>
   </div>
 
@@ -206,6 +212,9 @@ async function loadStatus(){
   document.getElementById('cBan').value = d.config.ban_seconds;
   document.getElementById('cPoll').value = d.config.poll_seconds;
   document.getElementById('cFPorts').value = (d.config.foreign_ports || []).join(',');
+  document.getElementById('cBlockCC').value = (d.config.block_countries || []).join(',');
+  document.getElementById('cAllowCC').value = (d.config.allow_countries || []).join(',');
+  document.getElementById('cReport').value = (d.config.report_hour === undefined ? -1 : d.config.report_hour);
   document.getElementById('tgTok').value = d.config.tg_token || '';
   document.getElementById('tgChat').value = d.config.tg_chat_id || '';
   document.getElementById('wlHint').textContent = '当前白名单: ' + ((d.config.whitelist||[]).join(', ') || '(空)');
@@ -236,6 +245,11 @@ async function savePolicy(){
     poll_seconds: +document.getElementById('cPoll').value,
     foreign_ports: (document.getElementById('cFPorts').value || '')
       .split(',').map(s => s.trim()).filter(Boolean).map(Number).filter(n => n > 0),
+    block_countries: (document.getElementById('cBlockCC').value || '')
+      .split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
+    allow_countries: (document.getElementById('cAllowCC').value || '')
+      .split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
+    report_hour: +document.getElementById('cReport').value,
   };
   const d = await post('/api/config', body);
   if (d.ok === false) return toast('保存失败: ' + (d.error || '未知错误'));
@@ -295,7 +309,9 @@ async function loadBlacklist(){
   tb.innerHTML = rows.map(r => `
     <tr>
       <td class="mono">${r.ip}</td>
-      <td>${r.country === 'FOREIGN' ? '<span class="badge y">境外</span>' : '<span class="badge">CN</span>'}</td>
+      <td>${r.country === 'CN' ? '<span class="badge">CN</span>'
+            : r.country && r.country !== '??' ? '<span class="badge y">' + r.country + '</span>'
+            : '<span class="badge">?</span>'}</td>
       <td>${r.reason === 'foreign' ? '国外 IP' : r.reason === 'threshold' ? '频率超限' : r.reason}</td>
       <td>${r.who || '-'}</td>
       <td>${fmtLeft(r.left)}</td>
