@@ -13,6 +13,8 @@
 | 模块 | 说明 |
 |---|---|
 | **国外 IP 拦截** | 内置中国 IPv4 段（APNIC delegated 数据，每日刷新，4119 个合并区间），非 CN 直接 `drop` |
+| **按国家拦截** | 合并 **5 大 RIR**（APNIC/ARIN/RIPE/LACNIC/AFRINIC）共 26 万条记录 → **143565 个区间 / 239 个国家**；可「只拦 US,RU」或「只放行 CN,HK,TW」 |
+| **每日报表** | `report_hour` 设成 0-23 中的某个小时，到点推送当天拦截数、国家分布、黑名单量到 Telegram |
 | **按端口拦截** | `foreign_ports` 可限定只对指定端口（如 80,443）做境外拦截，SSH 等管理端口不受影响 |
 | **阈值拉黑** | 同一 IP 在时间窗内出现 N 次连接 → 自动拉黑（默认 5 次/300 秒） |
 | **Telegram 控制** | `/status /top /list /ban /unban /white /switch /geo /report` |
@@ -111,6 +113,9 @@ docker compose up -d
 | `window_seconds` | 300 | 滑动窗口长度 |
 | `ban_seconds` | 86400 | 封禁时长，0 = 永久 |
 | `block_foreign` | false | 是否直接拦截非中国 IP |
+| `block_countries` | [] | 命中这些国家代码即拦，如 `["US","RU"]` |
+| `allow_countries` | [] | 只放行这些国家（优先级最高），如 `["CN","HK","TW","MO"]` |
+| `report_hour` | -1 | 每日报表推送小时（0-23），-1 = 关闭 |
 | `foreign_ports` | [] | 只对这些端口做境外拦截，空 = 全部 |
 | `auto_ban` | true | 是否按阈值自动拉黑 |
 | `dry_run` | false | 演练模式 |
