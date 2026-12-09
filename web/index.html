@@ -90,6 +90,7 @@ tbody tr:hover{background:#1c2430}
       <label class="f">时间窗(秒)<input type="number" id="cWin" min="10"></label>
       <label class="f">封禁时长(秒, 0=永久)<input type="number" id="cBan" min="0"></label>
       <label class="f">采集间隔(秒)<input type="number" id="cPoll" min="1" step="0.5"></label>
+      <label class="f">境外拦截端口(空=全部)<input id="cFPorts" placeholder="80,443" style="width:130px"></label>
       <button class="pri" onclick="savePolicy()">保存</button>
     </div>
     <div class="hint">阈值 = 同一 IP 在时间窗内出现 N 次连接即拉黑。</div>
@@ -111,6 +112,7 @@ tbody tr:hover{background:#1c2430}
     <div class="row">
       <button onclick="post('/api/geo/refresh',{}).then(r=>toast('CN 段已刷新: '+r.count+' 条'))">刷新 CN 段</button>
       <button onclick="post('/api/test-notify',{}).then(()=>toast('已发送测试消息到 Telegram'))">测试 TG 通知</button>
+      <button onclick="exportCfg()">导出配置</button>
     </div>
   </div>
 </section>
@@ -192,7 +194,8 @@ async function loadStatus(){
   document.getElementById('kGeo').innerHTML = (d.geo.count||0) + '<small>段</small>';
   document.getElementById('kGeoHint').textContent = d.geo.source + ' · ' + d.geo.updated;
   document.getElementById('kEng').textContent = d.blocker.mode === 'nft' ? 'nftables' : d.blocker.mode;
-  document.getElementById('kEngHint').textContent = d.blocker.ready ? '就绪' : '未就绪（检查 NET_ADMIN）';
+  document.getElementById('kEngHint').textContent = (d.blocker.ready ? '就绪' : '未就绪（检查 NET_ADMIN）')
+    + ' · 已丢包 ' + (d.blocker.dropped_packets || 0);
   document.getElementById('lastup').textContent = new Date().toLocaleTimeString();
 
   setSw('swForeign', d.config.block_foreign);
@@ -202,6 +205,7 @@ async function loadStatus(){
   document.getElementById('cWin').value = d.config.window_seconds;
   document.getElementById('cBan').value = d.config.ban_seconds;
   document.getElementById('cPoll').value = d.config.poll_seconds;
+  document.getElementById('cFPorts').value = (d.config.foreign_ports || []).join(',');
   document.getElementById('tgTok').value = d.config.tg_token || '';
   document.getElementById('tgChat').value = d.config.tg_chat_id || '';
   document.getElementById('wlHint').textContent = '当前白名单: ' + ((d.config.whitelist||[]).join(', ') || '(空)');
@@ -230,11 +234,27 @@ async function savePolicy(){
     window_seconds: +document.getElementById('cWin').value,
     ban_seconds: +document.getElementById('cBan').value,
     poll_seconds: +document.getElementById('cPoll').value,
+    foreign_ports: (document.getElementById('cFPorts').value || '')
+      .split(',').map(s => s.trim()).filter(Boolean).map(Number).filter(n => n > 0),
   };
   const d = await post('/api/config', body);
+  if (d.ok === false) return toast('保存失败: ' + (d.error || '未知错误'));
   CFG = d.config || CFG;
   toast('策略已保存');
   await refreshAll();
+}
+
+async function exportCfg(){
+  try{
+    const d = await get('/api/export');
+    const blob = new Blob([JSON.stringify(d, null, 2)], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'mhguard-export-' + new Date().toISOString().slice(0,19).replace(/[:T]/g,'') + '.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast('已导出');
+  }catch(e){ toast('导出失败'); }
 }
 
 async function saveTg(){
